@@ -146,6 +146,8 @@ input:disabled, select:disabled, textarea:disabled { opacity: .6; cursor: not-al
 .drop .t { font-size: 15px; }
 .hint { color: var(--muted); font-size: 12.5px; }
 .hint b { color: var(--ink); }
+.addr-note { font-size: 12px; font-weight: 500; line-height: 1.4; }
+.addr-note.warn-text { color: var(--warn); }
 
 /* ---------- tabs / chips ---------- */
 .tabs, .chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -592,7 +594,7 @@ function stamp(ts) {
 /* ---------- localStorage (API settings and preferences) ---------- */
 const CFG_KEY = 'adnsms.config.v1';
 const PREF_KEY = 'adnsms.prefs.v1';
-const DEFAULT_CFG = { baseUrl: '', apiKey: '', apiSecret: '' };   // the API domain is typed in by the person, taken from their ADN account
+const DEFAULT_CFG = { baseUrl: '', apiKey: '', apiSecret: '' };   // the API address (the person's relay, https://<server>/sms-relay/<ACCESS_KEY>) is typed in by the person, never preset
 const DEFAULT_PREFS = {
   mode: 'MULTIBODY_CAMPAIGN', typeMode: 'AUTO', batchSize: 500, delayMs: 300, promo: '0',
   title: '', dedupe: true, skipEmpty: true, pageSize: 50, header: 'auto', merge: 'replace',
@@ -2192,21 +2194,44 @@ function renderProgress() {
 const ERR_HINT = {
   2001: 'invalid number', 2002: 'invalid message length', 2003: 'invalid parameter', 2004: 'too many recipients in one request',
   2005: 'invalid message type', 3001: 'wrong API key or secret', 4001: 'client disabled', 4002: 'mask disabled',
-  4003: 'API disabled for this account', 4004: 'this IP address is blocked (ADN accepts calls only from the IP addresses on your list)', 4005: 'not enough balance',
+  4003: 'API disabled for this account', 4004: 'the server that calls ADN must be on your ADN IP whitelist; with a relay, that is the relay\'s server', 4005: 'not enough balance',
   4006: 'account not configured', 5001: 'unknown error, usually on the operator side', 5004: 'record not found',
 };
 /* These errors will repeat for every request, so a run stops on them. */
 const FATAL = new Set([2003, 2004, 2005, 3001, 4001, 4002, 4003, 4004, 4005, 4006]);
 /* ADN refused these because of the number (2001) or the message length (2002), so the same SMS would be refused again. */
 const PERMANENT = new Set([2001, 2002]);
+/* ADN cannot be called from a browser page: it sends no CORS permission and accepts only the IP address on your whitelist. So the API
+   address is normally the address of a relay on your own server, https://<your-server>/sms-relay/<ACCESS_KEY>. The access key is the last
+   part of that address and works like a password. */
+const basePath = base => { try { return new URL(base).pathname.replace(/\/+$/, ''); } catch { return ''; } };
+const hostOf = base => { try { return new URL(base).host; } catch { return String(base || '').replace(/^https?:\/\//i, '').split(/[/?#]/)[0]; } };
+/* 'relay' = ends with /sms-relay/<access key>, 'nokey' = ends with /sms-relay, '' = any other address. */
+function relayKind(base) {
+  const p = basePath(base);
+  if (/\/sms-relay\/[^/]+$/i.test(p)) return 'relay';
+  return /\/sms-relay$/i.test(p) ? 'nokey' : '';
+}
+/* Text that comes back from a server is saved in the logs and in the reports, and some servers repeat the address they were called at
+   (for example "Cannot POST /sms-relay/..."). The access key is cut out of such text first. */
+function scrub(text, base) {
+  let t = String(text == null ? '' : text);
+  const m = /\/sms-relay\/([^/]+)$/i.exec(basePath(base));
+  if (m && m[1].length >= 8) t = t.split(m[1]).join('…');
+  return t.replace(/(\/sms-relay\/)[^/\s"'<>?#&]+/gi, '$1…');
+}
+
 /* A web page sees two different problems in the same way ("Failed to fetch"): the server cannot be reached at all, or the server
    answered but does not let web pages read its answers (CORS). A request in no-cors mode gets through only in the second case, so it
-   tells them apart. It carries no key or secret and reads nothing. */
+   tells them apart. It goes to the server's front page, never to the relay address (which contains the access key), carries no key or
+   secret and reads nothing. */
 async function probeReach(base) {
+  let target = base + '/';
+  try { target = new URL(base).origin + '/'; } catch { /* keep as typed */ }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 10000);
   try {
-    await fetch(base + '/', { method: 'GET', mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ctl.signal });
+    await fetch(target, { method: 'GET', mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ctl.signal });
     return 'blocked';
   } catch { return 'down'; } finally { clearTimeout(timer); }
 }
@@ -2214,17 +2239,29 @@ async function probeReach(base) {
 /* The reason, in plain words, for a request that got no usable reply (r.net is set). */
 async function explainNet(r, cfg) {
   const base = normBase(cfg.baseUrl);
-  let host = base;
-  try { host = new URL(base).host; } catch { /* keep as typed */ }
+  const host = hostOf(base);
+  const isRelay = relayKind(base) === 'relay';
+  const web = location.protocol === 'http:' || location.protocol === 'https:';
   const raw = r.msg || 'network error';
   if (/^http:/i.test(base) && location.protocol === 'https:') return `This page is opened over https, so the browser will not let it call ${host} over plain http. Use the https address of the server.`;
   if (/timed out/i.test(raw)) return `${host} did not answer in time. Check your internet connection and try again.`;
   if ((await probeReach(base)) === 'blocked') {
-    const where = location.protocol === 'http:' || location.protocol === 'https:' ? location.origin : 'a file on your computer';
-    return `${host} is reachable, but it does not let this page (${where}) read its replies (CORS). Your request still reaches the server, so the page cannot tell whether an SMS was accepted, and it will not send through this address. Use a relay on your own server (the server whose IP address ADN has whitelisted) and put the relay address in API settings.`;
+    /* A relay that is switched off, has no access key, or does not list this page answers without the CORS permission, and a browser reports that as a CORS error. */
+    if (isRelay) {
+      return `${host} answered, but it did not give this page permission to read its replies (CORS). Nothing is sent until this works. `
+        + (web
+          ? `On your server check that the relay is switched on, that its access key is set and is the one in this address, that ${location.origin} is in its list of allowed pages, and that the server passes /sms-relay/ on to the API (if it passes only /api/, put /api in front of /sms-relay in the address). `
+          : 'The relay answers only pages that are on its list, and a file opened from your computer cannot be on it, so open this page from its web address. Also check that the relay is switched on and that its access key is the one in this address. ')
+        + 'A relay that is off, or that does not know this page, shows up in a browser as this CORS error.';
+    }
+    const where = web ? location.origin : 'a file on your computer';
+    return `${host} is reachable, but it does not let this page (${where}) read its replies (CORS). Your request still reaches the server, so the page cannot tell whether an SMS was accepted, and it will not send through this address. Use a relay on your own server (the server whose IP address ADN has whitelisted) and put the relay address in API settings. It looks like https://<your-server>/sms-relay/<ACCESS_KEY>: the plain address of the server, or its /api part, is not enough.`;
   }
+  if (isRelay) return `Cannot reach ${host}. Check the address, your internet connection, and that the server is running (it is briefly unreachable while it restarts after an update). (${raw})`;
   return `Cannot reach ${host}. Check the API address and your internet connection. If both are right, the server may not allow browser requests (CORS): use a relay on your own server. (${raw})`;
 }
+/* How a reply that was not accepted is worded: ADN's own answer, or an error from the relay (which has no ADN error code). */
+const repliedText = out => (out.relay ? out.msg : `ADN replied: ${out.code ? out.code + ' ' : ''}${out.msg}`);
 const checkFailText = out => (out.net ? 'the page could not reach ADN or read its reply (open API settings and press Test connection for details)' : out.msg || 'no data returned');
 const MODE_LABEL = {
   MULTIBODY_CAMPAIGN: 'Personalised campaign', GENERAL_CAMPAIGN: 'Bulk campaign (same text)',
@@ -2254,8 +2291,8 @@ async function rawPost(path, fields, cfg, timeoutMs) {
   return { status: resp.status, json, text };
 }
 
-/* kind: ok = ADN accepted it. fail = ADN refused it (nothing was sent). unknown = no usable reply, it may or may not have gone out. */
-function interpret(raw) {
+/* kind: ok = ADN accepted it. fail = ADN (or the relay) refused it, nothing was sent. unknown = no usable reply, it may or may not have gone out. */
+function interpret(raw, cfg = S.cfg) {
   if (raw.net) return { kind: 'unknown', net: true, msg: raw.error };
   const j = raw.json;
   if (j && typeof j === 'object' && ('api_response_code' in j || 'api_response_message' in j)) {
@@ -2265,11 +2302,19 @@ function interpret(raw) {
     const name = (j.error && j.error.error_message) || j.api_response_message || 'FAILED';
     return { kind: 'fail', code, msg: ERR_HINT[code] ? `${name} (${ERR_HINT[code]})` : String(name), json: j, http: raw.status };
   }
-  const snip = (raw.text || '').replace(/\s+/g, ' ').slice(0, 140);
+  /* The relay on your own server reports its own errors as {"proxy_error": "..."}: wrong address or key, body too large, too many
+     requests (4xx, it stopped the request before ADN, so nothing was sent), or ADN not reachable / not answering (5xx, the request may
+     already have been passed on, so it is not known whether the SMS went out). */
+  if (j && typeof j === 'object' && typeof j.proxy_error === 'string') {
+    const why = scrub(j.proxy_error, cfg.baseUrl).replace(/\s+/g, ' ').trim().replace(/[.\s]+$/, '').slice(0, 200);
+    const msg = `Relay error (HTTP ${raw.status})${why ? ': ' + why : ''}`;
+    return raw.status >= 500 ? { kind: 'unknown', relay: true, msg, http: raw.status } : { kind: 'fail', code: null, relay: true, msg, http: raw.status };
+  }
+  const snip = scrub(raw.text || '', cfg.baseUrl).replace(/\s+/g, ' ').slice(0, 140);
   if (raw.status >= 400 && raw.status < 500) return { kind: 'fail', code: null, msg: `HTTP ${raw.status}${snip ? ': ' + snip : ''}`, http: raw.status };
   return { kind: 'unknown', msg: `Unexpected reply (HTTP ${raw.status})${snip ? ': ' + snip : ''}`, http: raw.status };
 }
-const api = async (path, fields = [], opts = {}) => interpret(await rawPost(path, fields, opts.cfg || S.cfg, opts.timeoutMs || 30000));
+const api = async (path, fields = [], opts = {}) => { const cfg = opts.cfg || S.cfg; return interpret(await rawPost(path, fields, cfg, opts.timeoutMs || 30000), cfg); };
 
 async function checkBalance(cfg) {
   const r = await api('check-balance', [], { cfg: cfg || S.cfg });
@@ -2284,18 +2329,32 @@ async function checkBalance(cfg) {
 
 /* ---------- API settings ---------- */
 function openSettings() {
-  const url = h('input', { type: 'text', value: S.cfg.baseUrl, placeholder: 'https://  (the API domain from your ADN account)', autocomplete: 'off', spellcheck: 'false' });
+  const url = h('input', { type: 'text', value: S.cfg.baseUrl, placeholder: 'https://<your-server>/sms-relay/<ACCESS_KEY>', autocomplete: 'off', spellcheck: 'false' });
   const key = h('input', { type: 'text', value: S.cfg.apiKey, autocomplete: 'off', spellcheck: 'false' });
   const sec = h('input', { type: 'password', value: S.cfg.apiSecret, autocomplete: 'new-password', spellcheck: 'false' });
   const result = h('div', { class: 'alerts' });
   const read = () => ({ baseUrl: normBase(url.value), apiKey: key.value.trim(), apiSecret: sec.value.trim() });
+  /* A short note under the address that says whether it looks like the address of a relay. */
+  const addrNote = h('small', { class: 'addr-note muted' });
+  const showAddrNote = () => {
+    const b = normBase(url.value), k = relayKind(b);
+    let text, kind = 'muted';
+    if (!url.value.trim()) text = 'The address of your relay: https://<your-server>/sms-relay/<ACCESS_KEY>. Only this part is needed, not /api/v1/... .';
+    else if (k === 'relay') text = 'Relay address. This page sends its requests to your server, and your server passes them on to ADN.';
+    else if (k === 'nokey') { text = 'The access key is missing: the address must end with /sms-relay/<ACCESS_KEY>.'; kind = 'warn'; }
+    else { text = 'Not a relay address (it should end with /sms-relay/<ACCESS_KEY>). A web page cannot call ADN directly: ADN sends no CORS permission and accepts only your whitelisted IP address. Ignore this only if it is another server of yours that allows this page.'; kind = 'warn'; }
+    addrNote.className = kind === 'warn' ? 'addr-note warn-text' : 'addr-note muted';
+    addrNote.textContent = text;
+  };
+  url.addEventListener('input', showAddrNote);
+  showAddrNote();
   const body = [
-    h('label', { class: 'f' }, h('span', null, 'API address (domain)'), url, h('small', { class: 'muted' }, 'Use the API domain shown in your ADNsms account or API guide. Only the domain is needed, not the /api/v1/... part.')),
+    h('label', { class: 'f' }, h('span', null, 'API address'), url, addrNote),
     h('label', { class: 'f' }, h('span', null, 'API key'), key),
     h('label', { class: 'f' }, h('span', null, 'API secret'), sec),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', onchange: e => { sec.type = e.target.checked ? 'text' : 'password'; } }), h('span', null, 'Show the secret')),
     result,
-    h('p', { class: 'hint' }, 'Saved in this browser only (localStorage) and sent only to the address above. Do not use this page on a shared computer. This page calls ADN straight from your browser, so the ADN server must allow browser requests (CORS). "Test connection" checks your balance and sends no SMS.'),
+    h('p', { class: 'hint' }, 'Saved in this browser only (localStorage) and sent only to the address above. Do not use this page on a shared computer. The access key in a relay address is a secret too: keep it private. "Test connection" checks your balance and sends no SMS.'),
   ];
   const showResult = (kind, text) => result.replaceChildren(h('div', { class: 'alert ' + kind }, text));
   const m = openModal({
@@ -2319,14 +2378,14 @@ function openSettings() {
           btn.disabled = false;
           if (r.kind === 'ok') showResult('good', r.sms !== null ? `Connected. Your balance is ${fmt(r.sms)} SMS.` : 'Connected. ADN did not return a balance figure (normal for post-paid accounts).');
           else if (r.net) showResult('bad', await explainNet(r, c));
-          else showResult('bad', `ADN replied: ${r.code ? r.code + ' ' : ''}${r.msg}`);
+          else showResult('bad', repliedText(r));
         },
       },
       {
         label: 'Save', kind: 'primary',
         onClick: mm => {
           const c = read();
-          if (!c.baseUrl) { showResult('bad', 'Enter the API address (domain) from your ADN account. It starts with https://'); return; }
+          if (!c.baseUrl) { showResult('bad', 'Enter the API address: the address of your relay, https://<your-server>/sms-relay/<ACCESS_KEY>.'); return; }
           try { new URL(c.baseUrl); } catch { showResult('bad', 'That API address is not a valid web address.'); return; }
           S.cfg = c;
           if (!lsSet(CFG_KEY, c)) toast('Your browser would not save the settings. They will be lost when this page closes.', 'warn', 7000);
@@ -2677,9 +2736,10 @@ async function reviewAndSend(statuses, retryUnknown = false, opts = {}) {
       const why = await explainNet(r, S.cfg);
       if (!m.el.isConnected) return;
       alerts.append(h('div', { class: 'alert bad' }, why));
-    } else if (r.kind === 'fail' && (r.code === null || FATAL.has(r.code))) {
+    } else if (r.relay || (r.kind === 'fail' && (r.code === null || FATAL.has(r.code)))) {
+      /* A balance check changes nothing, so when the relay cannot get an answer from ADN (5xx) it is safer to wait than to send. */
       balCell.textContent = 'could not check';
-      alerts.append(h('div', { class: 'alert bad' }, `ADN replied: ${r.code ? r.code + ' ' : ''}${r.msg}. Fix this in API settings, then try again.`));
+      alerts.append(h('div', { class: 'alert bad' }, `${repliedText(r)}. ${r.kind === 'unknown' ? 'The relay could not get an answer from ADN. Press Check again in a moment.' : 'Fix this in API settings, then try again.'}`));
     } else {
       balCell.textContent = 'could not check';
       alerts.append(h('div', { class: 'alert warn' }, `The balance check did not work (${r.msg}). You can still send.`));
@@ -2741,8 +2801,8 @@ async function sendTest() {
     openModal({ title: 'Cannot send a test SMS yet', body: [h('div', { class: 'alert bad' }, why)], actions: [{ label: 'Close', kind: 'primary', onClick: mm => mm.close(null) }] });
     return;
   }
-  if (pre.kind === 'fail' && (pre.code === null || FATAL.has(pre.code))) {
-    toast(`ADN replied: ${pre.code ? pre.code + ' ' : ''}${pre.msg}. Fix this in API settings, then try again.`, 'bad', 9000);
+  if (pre.relay || (pre.kind === 'fail' && (pre.code === null || FATAL.has(pre.code)))) {
+    toast(`${repliedText(pre)}. ${pre.kind === 'unknown' ? 'The relay could not get an answer from ADN. Try again in a moment.' : 'Fix this in API settings, then try again.'}`, 'bad', 9000);
     return;
   }
   const idx = S.view.preview;
@@ -2773,7 +2833,7 @@ async function sendTest() {
     await addSmsEntries(smsEntries(job, itemResults(job, out), 'Test'));
     renderLogs(); renderSmsLog();
     if (out.kind === 'ok') toast(`Test SMS accepted by ADN for ${num.num}.`, 'good');
-    else if (out.kind === 'fail') toast(`ADN did not accept the test: ${out.code ? out.code + ' ' : ''}${out.msg}`, 'bad', 9000);
+    else if (out.kind === 'fail') toast(out.relay ? `The relay did not pass the test on. ${out.msg}` : `ADN did not accept the test: ${out.code ? out.code + ' ' : ''}${out.msg}`, 'bad', 9000);
     else toast(`No usable reply from ADN (${out.msg}). The test may or may not have been sent.`, 'warn', 9000);
   } finally { btn.disabled = false; }
 }
@@ -3025,7 +3085,7 @@ function bindEvents() {
     b.disabled = false;
     if (r.kind === 'ok') toast(r.sms !== null ? `Balance: ${fmt(r.sms)} SMS.` : 'Connected. ADN did not return a balance figure.', 'good');
     else if (r.net) toast(await explainNet(r, S.cfg), 'bad', 12000);
-    else toast(`ADN replied: ${r.code ? r.code + ' ' : ''}${r.msg}`, 'bad', 8000);
+    else toast(repliedText(r), 'bad', 8000);
   });
   $('#btnClearLog').addEventListener('click', async () => {
     if (!S.logs.length) return;
@@ -3097,7 +3157,7 @@ async function init() {
 window.ADNSMS = {
   S, idb, normalizeBD, countParts, isGsmText, parseDelimited, flattenNumberList, compileTemplate, renderMessage, recompute, buildJobs, jobFields, interpret, decodeText,
   OPERATORS, OP_NAME, parseFilterSpec, applyFilters, resolvePart, partsForRow, selectTpl, collectItems, itemResults, smsEntries, addSmsEntries,
-  dismissSmsEntries, retryEntries, smsFiltered, renderSmsLog, renderAll, renderLogs, rebuildSmsIndex,
+  dismissSmsEntries, retryEntries, smsFiltered, renderSmsLog, renderAll, renderLogs, rebuildSmsIndex, normBase, relayKind, scrub,
 };
 window.ADNSMS.ready = init();
 
