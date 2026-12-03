@@ -2192,14 +2192,40 @@ function renderProgress() {
 const ERR_HINT = {
   2001: 'invalid number', 2002: 'invalid message length', 2003: 'invalid parameter', 2004: 'too many recipients in one request',
   2005: 'invalid message type', 3001: 'wrong API key or secret', 4001: 'client disabled', 4002: 'mask disabled',
-  4003: 'API disabled for this account', 4004: 'this IP address is blocked', 4005: 'not enough balance',
+  4003: 'API disabled for this account', 4004: 'this IP address is blocked (ADN accepts calls only from the IP addresses on your list)', 4005: 'not enough balance',
   4006: 'account not configured', 5001: 'unknown error, usually on the operator side', 5004: 'record not found',
 };
 /* These errors will repeat for every request, so a run stops on them. */
 const FATAL = new Set([2003, 2004, 2005, 3001, 4001, 4002, 4003, 4004, 4005, 4006]);
 /* ADN refused these because of the number (2001) or the message length (2002), so the same SMS would be refused again. */
 const PERMANENT = new Set([2001, 2002]);
-const NET_HELP = 'The browser could not complete the request. Check the API address and your internet connection. If both are right, the ADN server may not allow requests from web pages (CORS).';
+/* A web page sees two different problems in the same way ("Failed to fetch"): the server cannot be reached at all, or the server
+   answered but does not let web pages read its answers (CORS). A request in no-cors mode gets through only in the second case, so it
+   tells them apart. It carries no key or secret and reads nothing. */
+async function probeReach(base) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    await fetch(base + '/', { method: 'GET', mode: 'no-cors', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ctl.signal });
+    return 'blocked';
+  } catch { return 'down'; } finally { clearTimeout(timer); }
+}
+
+/* The reason, in plain words, for a request that got no usable reply (r.net is set). */
+async function explainNet(r, cfg) {
+  const base = normBase(cfg.baseUrl);
+  let host = base;
+  try { host = new URL(base).host; } catch { /* keep as typed */ }
+  const raw = r.msg || 'network error';
+  if (/^http:/i.test(base) && location.protocol === 'https:') return `This page is opened over https, so the browser will not let it call ${host} over plain http. Use the https address of the server.`;
+  if (/timed out/i.test(raw)) return `${host} did not answer in time. Check your internet connection and try again.`;
+  if ((await probeReach(base)) === 'blocked') {
+    const where = location.protocol === 'http:' || location.protocol === 'https:' ? location.origin : 'a file on your computer';
+    return `${host} is reachable, but it does not let this page (${where}) read its replies (CORS). Your request still reaches the server, so the page cannot tell whether an SMS was accepted, and it will not send through this address. Use a relay on your own server (the server whose IP address ADN has whitelisted) and put the relay address in API settings.`;
+  }
+  return `Cannot reach ${host}. Check the API address and your internet connection. If both are right, the server may not allow browser requests (CORS): use a relay on your own server. (${raw})`;
+}
+const checkFailText = out => (out.net ? 'the page could not reach ADN or read its reply (open API settings and press Test connection for details)' : out.msg || 'no data returned');
 const MODE_LABEL = {
   MULTIBODY_CAMPAIGN: 'Personalised campaign', GENERAL_CAMPAIGN: 'Bulk campaign (same text)',
   SINGLE_SMS: 'Single SMS, one by one in a loop', OTP: 'OTP, one by one in a loop',
@@ -2292,7 +2318,7 @@ function openSettings() {
           const r = await checkBalance(c);
           btn.disabled = false;
           if (r.kind === 'ok') showResult('good', r.sms !== null ? `Connected. Your balance is ${fmt(r.sms)} SMS.` : 'Connected. ADN did not return a balance figure (normal for post-paid accounts).');
-          else if (r.net) showResult('bad', `${NET_HELP} (${r.msg})`);
+          else if (r.net) showResult('bad', await explainNet(r, c));
           else showResult('bad', `ADN replied: ${r.code ? r.code + ' ' : ''}${r.msg}`);
         },
       },
@@ -2648,7 +2674,9 @@ async function reviewAndSend(statuses, retryUnknown = false, opts = {}) {
       goodToGo = true;
     } else if (r.net) {
       balCell.textContent = 'could not check';
-      alerts.append(h('div', { class: 'alert bad' }, `${NET_HELP} (${r.msg})`));
+      const why = await explainNet(r, S.cfg);
+      if (!m.el.isConnected) return;
+      alerts.append(h('div', { class: 'alert bad' }, why));
     } else if (r.kind === 'fail' && (r.code === null || FATAL.has(r.code))) {
       balCell.textContent = 'could not check';
       alerts.append(h('div', { class: 'alert bad' }, `ADN replied: ${r.code ? r.code + ' ' : ''}${r.msg}. Fix this in API settings, then try again.`));
@@ -2705,6 +2733,18 @@ async function sendTest() {
   if (!apiReady()) { openSettings(); return; }
   if (!S.anyTpl) { toast('Write a message first.', 'warn'); return; }
   if ((S.unknownVars.length && S.columns.length) || S.badParts.length) { toast('Fix the problems in the message first.', 'warn'); return; }
+  /* Same check as before a campaign: if the page cannot read ADN's replies, a test SMS could be sent without anyone seeing the result. */
+  const wait = showBusy('Checking the connection to ADN…');
+  let pre, why = '';
+  try { pre = await checkBalance(S.cfg); if (pre.net) why = await explainNet(pre, S.cfg); } finally { wait.close(); }
+  if (pre.net) {
+    openModal({ title: 'Cannot send a test SMS yet', body: [h('div', { class: 'alert bad' }, why)], actions: [{ label: 'Close', kind: 'primary', onClick: mm => mm.close(null) }] });
+    return;
+  }
+  if (pre.kind === 'fail' && (pre.code === null || FATAL.has(pre.code))) {
+    toast(`ADN replied: ${pre.code ? pre.code + ' ' : ''}${pre.msg}. Fix this in API settings, then try again.`, 'bad', 9000);
+    return;
+  }
   const idx = S.view.preview;
   const row = S.rows[idx];
   const ctx = { num: num.num, op: num.op, row: idx + 1 };
@@ -2741,7 +2781,7 @@ async function sendTest() {
 /* ---------- delivery status ---------- */
 async function checkRowSms(r) {
   const out = await api('sms-status', [['sms_uid', r.su]]);
-  if (out.kind !== 'ok' || !out.json.sms) { toast(`Could not check: ${out.msg || 'no data returned'}`, 'bad'); return; }
+  if (out.kind !== 'ok' || !out.json.sms) { toast(`Could not check: ${checkFailText(out)}`, 'bad'); return; }
   const s = out.json.sms;
   infoModal('SMS status', [
     ['Status', s.sms_status], ['To', s.recipient], ['SMS used', s.sms_quantity], ['Length', s.length], ['SMS ID', s.sms_uid], ['Campaign ID', s.campaign_uid],
@@ -2751,7 +2791,7 @@ async function checkRowSms(r) {
 /* Delivery status of one SMS of the log. The answer is kept in the entry. */
 async function checkSmsEntry(e) {
   const out = await api('sms-status', [['sms_uid', e.su]]);
-  if (out.kind !== 'ok' || !out.json.sms) { toast(`Could not check: ${out.msg || 'no data returned'}`, 'bad'); return; }
+  if (out.kind !== 'ok' || !out.json.sms) { toast(`Could not check: ${checkFailText(out)}`, 'bad'); return; }
   const s = out.json.sms;
   e.chk = { at: Date.now(), text: `${s.sms_status}${s.sms_quantity ? ', ' + s.sms_quantity + ' SMS' : ''}` };
   S.logVersion++;
@@ -2762,7 +2802,7 @@ async function checkSmsEntry(e) {
 async function checkLog(e) {
   const bySms = !!e.su;
   const out = await api(bySms ? 'sms-status' : 'campaign-status', [[bySms ? 'sms_uid' : 'campaign_uid', bySms ? e.su : e.cu]]);
-  if (out.kind !== 'ok') { toast(`Could not check: ${out.msg}`, 'bad'); return; }
+  if (out.kind !== 'ok') { toast(`Could not check: ${checkFailText(out)}`, 'bad'); return; }
   let text;
   if (bySms && out.json.sms) text = `${out.json.sms.sms_status}, ${out.json.sms.sms_quantity} SMS`;
   else if (out.json.campaign) {
@@ -2984,7 +3024,7 @@ function bindEvents() {
     const r = await checkBalance(S.cfg);
     b.disabled = false;
     if (r.kind === 'ok') toast(r.sms !== null ? `Balance: ${fmt(r.sms)} SMS.` : 'Connected. ADN did not return a balance figure.', 'good');
-    else if (r.net) toast(`${NET_HELP} (${r.msg})`, 'bad', 10000);
+    else if (r.net) toast(await explainNet(r, S.cfg), 'bad', 12000);
     else toast(`ADN replied: ${r.code ? r.code + ' ' : ''}${r.msg}`, 'bad', 8000);
   });
   $('#btnClearLog').addEventListener('click', async () => {
